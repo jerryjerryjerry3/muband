@@ -1,5 +1,6 @@
 from datetime import datetime, time, timedelta, timezone
 from getpass import getpass
+from threading import Event
 from time import sleep
 
 import numpy as np
@@ -11,8 +12,7 @@ from alpaca.data.timeframe import TimeFrame
 from requests.exceptions import RequestException
 
 from ou import fit_ou, z_score
-from overlay import run_overlay
-from screener import start_screener
+from screener import start_screener, update_page
 from signals import get_signal, is_usable
 
 FIT_SIZE = 240      # prices used for the fit
@@ -129,7 +129,7 @@ def wait_for_next_minute():
 
 
 def run_bot(client, ticker, show):
-    """Check once a minute until a live BUY or SELL hits. show() updates the overlay."""
+    """Check once a minute until a live BUY or SELL hits. show() updates the web page."""
 
     def report(badge, status, prices=None, result=None):
         print(f"{datetime.now():%H:%M}  {ticker}  {badge}  {status}")
@@ -141,7 +141,7 @@ def run_bot(client, ticker, show):
             prices = get_prices(client, ticker)
         except APIError as error:
             if error.status_code in (401, 403):
-                report("ERROR", "Alpaca rejected those keys. Close this and try again.")
+                report("ERROR", "Alpaca rejected those keys. Stop main.py and try again.")
                 return
             if error.status_code in (400, 404, 422):
                 report("ERROR", "Alpaca didn't accept that request. Check the ticker.")
@@ -165,6 +165,7 @@ def run_bot(client, ticker, show):
                     report("HOLD", f"As of {as_of}", prices, result)
                 else:
                     report(result["signal"], f"Alert hit {as_of}. Tracking stopped.", prices, result)
+                    print("\a")             # makes a sound
                     print_report(ticker, prices, result)
                     return
             first_check = False
@@ -180,8 +181,13 @@ def main():
 
     client = StockHistoricalDataClient(api_key, secret_key)   # prices only, can't trade
     start_screener(ticker)
-    print("Tracker is open. Close its window or press Ctrl+C here to stop.")
-    run_overlay(ticker, lambda show: run_bot(client, ticker, show))
+    print("Press Ctrl+C here to stop.")
+    try:
+        run_bot(client, ticker, update_page)
+        print("\nTracking stopped. The page stays up until you press Ctrl+C.")
+        Event().wait()
+    except KeyboardInterrupt:
+        print("\nStopped.")
 
 
 if __name__ == "__main__":
