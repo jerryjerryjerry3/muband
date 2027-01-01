@@ -16,6 +16,7 @@ from signals import get_signal, is_usable
 FIT_SIZE = 240      # prices used for the fit
 MU_LOOKBACK = 30    # minutes back when checking if the mean moved
 MAX_AGE = timedelta(minutes=5)   # older prices don't count as live
+SIP_DELAY = timedelta(minutes=16)   # all-exchange prices are free after 15 minutes
 
 
 def ask_keys():
@@ -36,20 +37,36 @@ def closing_time(day):
     return time(16, 0)
 
 
-def get_prices(client, ticker):
-    """One-minute closes from the newest session with enough data, or None."""
-    now = datetime.now(timezone.utc)
+def get_closes(client, ticker, feed, end=None):
+    """One-minute closing prices from the last 7 days. Only real trades, no filled-in prices."""
     request = StockBarsRequest(
         symbol_or_symbols=ticker,
         timeframe=TimeFrame.Minute,
-        start=now - timedelta(days=7),
-        feed=DataFeed.IEX,
+        start=datetime.now(timezone.utc) - timedelta(days=7),
+        end=end,
+        feed=feed,
     )
     bars = client.get_stock_bars(request).df
-    if bars.empty:
+    return None if bars.empty else bars.loc[ticker]["close"].dropna()
+
+
+def get_prices(client, ticker):
+    """One-minute closes from the newest session with enough data, or None."""
+    now = datetime.now(timezone.utc)
+    closes = get_closes(client, ticker, DataFeed.IEX)      # one exchange, but up to date
+
+    # IEX skips minutes when nobody trades there. Prices from all exchanges (SIP) have far
+    # fewer gaps, and Alpaca's free plan allows them once they are 15 minutes old.
+    try:
+        all_exchanges = get_closes(client, ticker, DataFeed.SIP, end=now - SIP_DELAY)
+    except APIError as error:
+        print(f"All-exchange prices unavailable ({error.status_code}), using IEX only")
+        all_exchanges = None
+    if all_exchanges is not None:
+        closes = all_exchanges if closes is None else all_exchanges.combine_first(closes)
+    if closes is None:
         return None
 
-    closes = bars.loc[ticker]["close"].dropna()
     closes = closes[closes.index <= now - timedelta(minutes=1)]   # drop an unfinished bar
     closes = closes.tz_convert("America/New_York")
 
