@@ -1,7 +1,5 @@
 from datetime import datetime, time, timedelta, timezone
 from getpass import getpass
-from threading import Event
-from time import sleep
 
 import numpy as np
 from alpaca.common.exceptions import APIError
@@ -12,7 +10,7 @@ from alpaca.data.timeframe import TimeFrame
 from requests.exceptions import RequestException
 
 from ou import fit_ou, z_score
-from screener import start_screener, update_page
+from screener import start_screener, ticker_chosen, update_page, wait_for_ticker
 from signals import get_signal, is_usable
 
 FIT_SIZE = 240      # prices used for the fit
@@ -20,15 +18,14 @@ MU_LOOKBACK = 30    # minutes back when checking if the mean moved
 MAX_AGE = timedelta(minutes=5)   # older prices don't count as live
 
 
-def ask_inputs():
-    ticker = input("Stock ticker (e.g. KO): ").strip().upper()
+def ask_keys():
     # getpass hides what you type; the keys only ever live in memory
     api_key = getpass("Alpaca API key (hidden): ").strip()
     secret_key = getpass("Alpaca secret key (hidden): ").strip()
 
-    if not ticker or not api_key or not secret_key:
-        raise ValueError("Ticker, API key and secret key are all required.")
-    return ticker, api_key, secret_key
+    if not api_key or not secret_key:
+        raise ValueError("The API key and secret key are both required.")
+    return api_key, secret_key
 
 
 def closing_time(day):
@@ -124,16 +121,18 @@ def print_report(ticker, prices, result):
 
 
 def wait_for_next_minute():
+    """Wait for the next price. Returns True early if a stock is chosen on the page."""
     now = datetime.now()
-    sleep(65 - now.second)       # 5 seconds past the minute, so the new bar is ready
+    return ticker_chosen.wait(65 - now.second)   # 5 seconds past the minute, so the new bar is ready
 
 
 def run_bot(client, ticker, show):
-    """Check once a minute until a live BUY or SELL hits. show() updates the web page."""
+    """Check once a minute until a live BUY or SELL hits, or another stock is chosen.
+    show() updates the web page."""
 
     def report(badge, status, prices=None, result=None):
         print(f"{datetime.now():%H:%M}  {ticker}  {badge}  {status}")
-        show({"badge": badge, "status": status, "prices": prices, "result": result})
+        show({"ticker": ticker, "badge": badge, "status": status, "prices": prices, "result": result})
 
     first_check = True
     while True:
@@ -150,6 +149,8 @@ def run_bot(client, ticker, show):
         except RequestException:
             report("RETRYING", "Connection problem, trying again next minute")
         else:
+            if ticker_chosen.is_set():       # switched while prices were loading
+                return
             if prices is None:
                 if first_check:
                     report("ERROR", "Not enough one-minute prices. Check the ticker or pick a busier stock.")
@@ -164,28 +165,28 @@ def run_bot(client, ticker, show):
                 elif result["signal"] == "HOLD":
                     report("HOLD", f"As of {as_of}", prices, result)
                 else:
-                    report(result["signal"], f"Alert hit {as_of}. Tracking stopped.", prices, result)
+                    report(result["signal"], f"Alert hit {as_of}. Press Track to start again.", prices, result)
                     print("\a")             # makes a sound
                     print_report(ticker, prices, result)
                     return
             first_check = False
-        wait_for_next_minute()
+        if wait_for_next_minute():
+            return
 
 
 def main():
     try:
-        ticker, api_key, secret_key = ask_inputs()
+        api_key, secret_key = ask_keys()
     except ValueError as error:
         print("Bad input:", error)
         return
 
     client = StockHistoricalDataClient(api_key, secret_key)   # prices only, can't trade
-    start_screener(ticker)
-    print("Press Ctrl+C here to stop.")
+    start_screener()
+    print("Choose a stock on the page. Press Ctrl+C here to stop.")
     try:
-        run_bot(client, ticker, update_page)
-        print("\nTracking stopped. The page stays up until you press Ctrl+C.")
-        Event().wait()
+        while True:
+            run_bot(client, wait_for_ticker(), update_page)
     except KeyboardInterrupt:
         print("\nStopped.")
 
